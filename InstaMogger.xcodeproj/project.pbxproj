@@ -1,0 +1,159 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+		F0000000000000000000000A /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = F00000000000000000000001; proxyType = 1; remoteGlobalIDString = F00000000000000000000010; remoteInfo = InstaMogger; };
+		F00000000000000000000011 /* InstaMogger.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = InstaMogger.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F00000000000000000000021 /* InstaMoggerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = InstaMoggerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F00000000000000000000003 /* Config */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Config; sourceTree = "<group>"; };
+		F00000000000000000000012 /* InstaMogger */ = {isa = PBXFileSystemSynchronizedRootGroup; path = InstaMogger; sourceTree = "<group>"; };
+		F00000000000000000000022 /* InstaMoggerTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = InstaMoggerTests; sourceTree = "<group>"; };
+		F00000000000000000000013 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		F00000000000000000000014 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		F00000000000000000000015 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		F00000000000000000000023 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		F00000000000000000000024 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		F00000000000000000000002 = {isa = PBXGroup; children = (F00000000000000000000012, F00000000000000000000022, F00000000000000000000003, F00000000000000000000004); sourceTree = "<group>"; };
+		F00000000000000000000004 /* Products */ = {isa = PBXGroup; children = (F00000000000000000000011, F00000000000000000000021); name = Products; sourceTree = "<group>"; };
+		F00000000000000000000010 /* InstaMogger */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00000000000000000000016;
+			buildPhases = (F00000000000000000000014, F00000000000000000000013, F00000000000000000000015);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (F00000000000000000000012);
+			name = InstaMogger;
+			productName = InstaMogger;
+			productReference = F00000000000000000000011;
+			productType = "com.apple.product-type.application";
+		};
+		F00000000000000000000020 /* InstaMoggerTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00000000000000000000026;
+			buildPhases = (F00000000000000000000024, F00000000000000000000023);
+			buildRules = ();
+			dependencies = (F0000000000000000000000B);
+			fileSystemSynchronizedGroups = (F00000000000000000000022);
+			name = InstaMoggerTests;
+			productName = InstaMoggerTests;
+			productReference = F00000000000000000000021;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		F0000000000000000000000B /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = F00000000000000000000010; targetProxy = F0000000000000000000000A; };
+		F00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2630; TargetAttributes = {F00000000000000000000020 = {TestTargetID = F00000000000000000000010; }; }; };
+			buildConfigurationList = F00000000000000000000005;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = F00000000000000000000002;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = F00000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (F00000000000000000000010, F00000000000000000000020);
+		};
+		F00000000000000000000006 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				ONLY_ACTIVE_ARCH = YES;
+				DEVELOPMENT_TEAM = K3536ZTA73;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		F00000000000000000000007 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				DEVELOPMENT_TEAM = K3536ZTA73;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		F00000000000000000000017 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.duman190.InstaMogger;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		F00000000000000000000018 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.duman190.InstaMogger;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		F00000000000000000000027 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.duman190.InstaMoggerTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/InstaMogger.app/InstaMogger";
+			};
+			name = Debug;
+		};
+		F00000000000000000000028 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.duman190.InstaMoggerTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/InstaMogger.app/InstaMogger";
+			};
+			name = Release;
+		};
+		F00000000000000000000005 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000006, F00000000000000000000007); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000016 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000017, F00000000000000000000018); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000026 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000027, F00000000000000000000028); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+	};
+	rootObject = F00000000000000000000001 /* Project object */;
+}

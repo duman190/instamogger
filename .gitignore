@@ -1,0 +1,8 @@
+.DS_Store
+build*/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.claude/
+# Your own photos and test renders
+samples/
