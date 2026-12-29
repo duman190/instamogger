@@ -155,14 +155,14 @@ final class PhotoEditor {
             return Kernels.composeBaked.apply(extent: photo.extent, arguments: [
                 baked.baseCI, baked.cleanLinCI, baked.defSceneCI, baked.extraCI,
                 numbers, CIVector(x: s.scene, y: s.warmth), Double(baked.lilacTarget),
-            ])!
+            ])!.cropped(to: photo.extent)
         }
         let layers = self.layers!
         return Kernels.compose.apply(extent: photo.extent, arguments: [
             layers.photo, layers.mask, layers.traits, layers.b1, layers.b2, layers.b3, layers.b4,
             layers.s1, layers.s2, numbers, CIVector(x: s.scene, y: s.warmth), skinShift,
             CIVector(x: map.skin.mean.x, y: map.skin.mean.y),
-        ])!
+        ])!.cropped(to: photo.extent)
     }
 
     /// For checking what the editor takes for body (red) and face (green).

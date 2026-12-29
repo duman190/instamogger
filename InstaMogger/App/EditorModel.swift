@@ -1,11 +1,14 @@
 import CoreGraphics
 import Observation
+import OSLog
 import Photos
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class EditorModel {
+    private static let log = Logger(subsystem: "InstaMogger", category: "Save")
     enum Phase: Equatable { case empty, opening, ready }
 
     private(set) var phase = Phase.empty
@@ -111,16 +114,32 @@ final class EditorModel {
         saving = true
         defer { saving = false }
         do {
-            guard await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized else {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
                 problem = "InstaMogger can't add to Photos. Allow it in Settings → Apps → InstaMogger → Photos."
                 return
             }
             let file = try await engine.export(settings, beforeAndAfter: beforeAndAfter)
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("heic")
+            try file.write(to: tempURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            var createdID: String?
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: file, options: nil)
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = UTType.heic.identifier
+                options.shouldMoveFile = false
+                request.addResource(with: .photo, fileURL: tempURL, options: options)
+                createdID = request.placeholderForCreatedAsset?.localIdentifier
             }
+            guard let createdID else { throw EditError.unwritable }
+            Self.log.info("Saved photo to Photos: id=\(createdID, privacy: .public), bytes=\(file.count), pair=\(beforeAndAfter)")
             show("Saved to Photos", seconds: 2.5)
         } catch {
+            Self.log.error("Save failed: \(error.localizedDescription, privacy: .public)")
             problem = error.localizedDescription
         }
     }

@@ -105,11 +105,22 @@ actor PhotoEngine {
 
         var properties = CGImageSourceCreateWithData(data as CFData, nil)
             .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [String: Any] } ?? [:]
+        // Strip Apple Camera MakerNote (Live Photo UUID, HDR headroom, and native-capture tags that
+        // cause iOS Photos to treat saved edits as raw camera captures and omit them from Recently Saved).
+        properties.removeValue(forKey: kCGImagePropertyMakerAppleDictionary as String)
+        properties.removeValue(forKey: kCGImagePropertyPixelWidth as String)
+        properties.removeValue(forKey: kCGImagePropertyPixelHeight as String)
         // The pixels are upright now. The old rotation would turn them again.
         properties[kCGImagePropertyOrientation as String] = 1
         if var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            tiff[kCGImagePropertyTIFFSoftware as String] = "InstaMogger"
             properties[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            exif[kCGImagePropertyExifPixelXDimension as String] = Int(result.extent.width)
+            exif[kCGImagePropertyExifPixelYDimension as String] = Int(result.extent.height)
+            properties[kCGImagePropertyExifDictionary as String] = exif
         }
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let file = context.heifRepresentation(of: result.settingProperties(properties), format: .RGBA8,

@@ -203,7 +203,9 @@ final class InstaMoggerTests: XCTestCase {
         // Stored sideways, as an iPhone does.
         let sideways = context.createCGImage(draw().oriented(.left), from: draw().oriented(.left).extent)!
         CGImageDestinationAddImage(out, sideways, [
-            kCGImagePropertyOrientation: 6, kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:05"],
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:05"],
+            kCGImagePropertyMakerAppleDictionary: ["17": "LIVE-PHOTO-UUID-TEST"],
         ] as CFDictionary)
         CGImageDestinationFinalize(out)
 
@@ -216,6 +218,7 @@ final class InstaMoggerTests: XCTestCase {
             XCTAssertEqual(info[kCGImagePropertyPixelHeight] as? Int, 800)
             XCTAssertEqual(info[kCGImagePropertyPixelWidth] as? Int, pair ? 1207 : 600)
             XCTAssertEqual(info[kCGImagePropertyOrientation] as? Int ?? 1, 1)
+            XCTAssertNil(info[kCGImagePropertyMakerAppleDictionary])
             let exif = info[kCGImagePropertyExifDictionary] as? [CFString: Any]
             XCTAssertEqual(exif?[kCGImagePropertyExifDateTimeOriginal] as? String, "2026:01:02 03:04:05")
         }
@@ -274,5 +277,40 @@ final class InstaMoggerTests: XCTestCase {
         let shrunk = PhotoEditor.shrink(large, to: 800)
         XCTAssertEqual(contrast(small, bodyArea), contrast(shrunk, bodyArea), accuracy: 0.015)
         XCTAssertEqual(brightness(small, bodyArea), brightness(shrunk, bodyArea), accuracy: 0.015)
+    }
+
+    /// Exercises PhotoEngine open + HEIC export on a 12MP rotated iPhone-sized HEIC (the coarse Metal export path).
+    func testLargeHEICExportThroughEngine() async throws {
+        let large = draw(CGSize(width: 3024, height: 4032))
+        let data = NSMutableData()
+        let out = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil)!
+        let sideways = context.createCGImage(large.oriented(.left), from: large.oriented(.left).extent)!
+        CGImageDestinationAddImage(out, sideways, [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:05"],
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(out))
+
+        let engine = PhotoEngine()
+        let decoded = try PhotoEngine.decode(data as Data)
+        _ = try await engine.prepare(decoded)
+        let file = try await engine.export(Look.standard.settings, beforeAndAfter: false)
+        let saved = try XCTUnwrap(CGImageSourceCreateWithData(file as CFData, nil))
+        let info = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(saved, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(info[kCGImagePropertyPixelWidth] as? Int, 3024)
+        XCTAssertEqual(info[kCGImagePropertyPixelHeight] as? Int, 4032)
+        XCTAssertEqual(info[kCGImagePropertyOrientation] as? Int ?? 1, 1)
+
+        // Verify pixels are not blank/corrupted.
+        let decodedOut = try XCTUnwrap(CGImageSourceCreateImageAtIndex(saved, 0, nil))
+        let outCI = CIImage(cgImage: decodedOut)
+        let bodyB = brightness(outCI, CGRect(x: 1000, y: 1000, width: 200, height: 200))
+        XCTAssertGreaterThan(bodyB, 0.2, "Exported HEIC should not be black!")
+
+        let pairFile = try await engine.export(Look.standard.settings, beforeAndAfter: true)
+        let pairSaved = try XCTUnwrap(CGImageSourceCreateWithData(pairFile as CFData, nil))
+        let pairInfo = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(pairSaved, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(pairInfo[kCGImagePropertyPixelWidth] as? Int, 6084)
+        XCTAssertEqual(pairInfo[kCGImagePropertyPixelHeight] as? Int, 4032)
     }
 }
