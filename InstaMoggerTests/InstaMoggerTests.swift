@@ -224,4 +224,55 @@ final class InstaMoggerTests: XCTestCase {
     func testUnreadableFileIsReported() async {
         do { _ = try await PhotoEngine().open(Data([1, 2, 3])); XCTFail("should throw") } catch { XCTAssertEqual(error as? EditError, .unreadable) }
     }
+
+    func testReadPreviewRespectsOrientationAndMaxSide() throws {
+        let data = NSMutableData()
+        let out = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
+        let sideways = context.createCGImage(draw().oriented(.left), from: draw().oriented(.left).extent)!
+        CGImageDestinationAddImage(out, sideways, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        CGImageDestinationFinalize(out)
+
+        // Should rotate upright without upscaling beyond 600x800.
+        let full = try PhotoEditor.readPreview(data as Data, maxSide: 2000)
+        XCTAssertEqual(full.width, 600)
+        XCTAssertEqual(full.height, 800)
+
+        // Should cap longer side at maxSide while keeping upright orientation.
+        let small = try PhotoEditor.readPreview(data as Data, maxSide: 400)
+        XCTAssertEqual(small.width, 300)
+        XCTAssertEqual(small.height, 400)
+    }
+
+    func testMetalBakedThumbnailsAndLivePreview() async throws {
+        let data = NSMutableData()
+        let out = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
+        let cg = context.createCGImage(draw(), from: CGRect(origin: .zero, size: size))!
+        CGImageDestinationAddImage(out, cg, nil)
+        CGImageDestinationFinalize(out)
+
+        let decoded = try PhotoEngine.decode(data as Data)
+        XCTAssertEqual(decoded.cgImage.width, 600)
+        XCTAssertEqual(decoded.cgImage.height, 800)
+        XCTAssertNotNil(decoded.livePreview)
+        XCTAssertNil(decoded.livePreview?.baked)
+
+        let opened = try await PhotoEngine().prepare(decoded)
+        XCTAssertNotNil(opened.livePreview?.baked)
+        XCTAssertEqual(opened.thumbnails.count, Look.all.count)
+        for look in Look.all {
+            let thumb = try XCTUnwrap(opened.thumbnails[look.name])
+            XCTAssertLessThanOrEqual(max(thumb.width, thumb.height), 220)
+            XCTAssertGreaterThan(min(thumb.width, thumb.height), 100)
+        }
+    }
+
+    /// Exercises the fast Metal coarse-layer export path (> 2048px) and ensures it matches the preview.
+    func testLargeFullSizeExportMatchesPreview() {
+        let settings = Look.all[2].settings
+        let small = editor(draw(), bake: true).edited(settings)
+        let large = editor(draw(CGSize(width: 2100, height: 2800)), bake: false).edited(settings)
+        let shrunk = PhotoEditor.shrink(large, to: 800)
+        XCTAssertEqual(contrast(small, bodyArea), contrast(shrunk, bodyArea), accuracy: 0.015)
+        XCTAssertEqual(brightness(small, bodyArea), brightness(shrunk, bodyArea), accuracy: 0.015)
+    }
 }

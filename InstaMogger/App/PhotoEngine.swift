@@ -1,11 +1,21 @@
+import CoreGraphics
 import CoreImage
+import Dispatch
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Runs the editor off the main thread: a baked, screen-size copy for the sliders and the full-size photo for saving.
+/// Runs the editor off the main thread: GPU-baked preview maps for 120fps sliders and full-size tiled export for saving.
 actor PhotoEngine {
-    struct Opened {
+    struct Decoded: @unchecked Sendable {
+        let data: Data
+        let cgImage: CGImage
+        let livePreview: LivePreview?
+    }
+
+    struct Opened: @unchecked Sendable {
         let original: CGImage
+        let livePreview: LivePreview?
+        let thumbnails: [String: CGImage]
         let foundPerson: Bool
         let foundFace: Bool
     }
@@ -14,14 +24,59 @@ actor PhotoEngine {
     private var data: Data?
     private var preview: PhotoEditor?
 
+    /// Pre-compiles Metal + Core Image shaders and pre-loads Vision neural networks in parallel during idle launch time.
+    nonisolated static func warmUp() {
+        let tasks: [() -> Void] = [
+            { MetalRuntime.warmUp() },
+            { Kernels.warmUp() },
+            { BodyMapper.warmUp() },
+        ]
+        DispatchQueue.concurrentPerform(iterations: tasks.count) { tasks[$0]() }
+    }
+
+    /// Stage 1: Fast hardware-subsampled decode + immediate GPU upload so the photo appears on screen in ~25-80 ms.
+    nonisolated static func decode(_ data: Data) throws -> Decoded {
+        let cg = try PhotoEditor.readPreview(data, maxSide: 2000)
+        let livePreview: LivePreview?
+        if let runtime = MetalRuntime.shared, let tex = runtime.uploadCGImage(cg) {
+            livePreview = LivePreview(runtime: runtime, size: CGSize(width: cg.width, height: cg.height), original: tex, baked: nil)
+        } else {
+            livePreview = nil
+        }
+        return Decoded(data: data, cgImage: cg, livePreview: livePreview)
+    }
+
+    /// Stage 2: Runs Vision body/face/skin mapping, single-command-buffer Metal baking, and batch 7-look thumbnails.
+    func prepare(_ decoded: Decoded) throws -> Opened {
+        let photo = CIImage(cgImage: decoded.cgImage)
+        let map = try BodyMapper.map(photo, cgImage: decoded.cgImage, context: context)
+        let editor = PhotoEditor(photo: photo, map: map, context: context, bake: true,
+                                 originalTexture: decoded.livePreview?.original)
+        self.data = decoded.data
+        self.preview = editor
+
+        let livePreview: LivePreview?
+        let thumbnails: [String: CGImage]
+        if let baked = editor.bakedMaps {
+            livePreview = LivePreview(runtime: baked.runtime, size: baked.size, original: baked.original, baked: baked)
+            thumbnails = baked.renderThumbnails(Look.all)
+        } else {
+            livePreview = nil
+            var fallback: [String: CGImage] = [:]
+            for look in Look.all {
+                if let cg = try? picture(PhotoEditor.shrink(editor.edited(look.settings), to: 220)) {
+                    fallback[look.name] = cg
+                }
+            }
+            thumbnails = fallback
+        }
+
+        return Opened(original: decoded.cgImage, livePreview: livePreview, thumbnails: thumbnails,
+                      foundPerson: map.foundPerson, foundFace: map.faceCount > 0)
+    }
+
     func open(_ data: Data) throws -> Opened {
-        let photo = PhotoEditor.shrink(try PhotoEditor.read(data), to: 2000)
-        let map = try BodyMapper.map(photo, context: context)
-        let editor = PhotoEditor(photo: photo, map: map, context: context, bake: true)
-        let original = try picture(photo)
-        self.data = data
-        preview = editor
-        return Opened(original: original, foundPerson: map.foundPerson, foundFace: map.faceCount > 0)
+        try prepare(try Self.decode(data))
     }
 
     func render(_ settings: EditSettings) throws -> CGImage {
@@ -31,14 +86,20 @@ actor PhotoEngine {
 
     func thumbnail(_ settings: EditSettings) throws -> CGImage {
         guard let preview else { throw EditError.unreadable }
-        return try picture(PhotoEditor.shrink(preview.edited(settings), to: 260))
+        if let baked = preview.bakedMaps,
+           let cg = baked.renderThumbnails([Look(name: "t", settings: settings)])["t"] {
+            return cg
+        }
+        return try picture(PhotoEditor.shrink(preview.edited(settings), to: 220))
     }
 
     /// The edited photo at full size as HEIC, with the original's date, place and camera data.
     func export(_ settings: EditSettings, beforeAndAfter: Bool) throws -> Data {
         guard let data, let preview else { throw EditError.unreadable }
         let photo = try PhotoEditor.read(data)
-        let editor = PhotoEditor(photo: photo, map: preview.map.resized(to: photo.extent.size), context: context, bake: false)
+        let editor = PhotoEditor(photo: photo, map: preview.map.resized(to: photo.extent.size),
+                                 context: context, bake: false,
+                                 previewTexture: preview.bakedMaps?.original)
         var result = editor.edited(settings)
         if beforeAndAfter { result = Self.pair(photo, result) }
 

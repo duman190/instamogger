@@ -1,4 +1,5 @@
 import CoreImage
+import Dispatch
 
 /// The per-pixel steps. Compiled on the device, so building the app needs no Metal toolchain.
 enum Kernels {
@@ -9,6 +10,16 @@ enum Kernels {
     static let lines = general("lines", linesSource)
     static let pack = color("pack", packSource)
     static let compose = color("compose", composeSource)
+    static let composeBaked = color("composeBaked", composeBakedSource)
+
+    /// Compiles all Core Image kernels concurrently across CPU cores so first use never stalls sequentially.
+    static func warmUp() {
+        let tasks: [() -> Void] = [
+            { _ = skinMask }, { _ = weigh }, { _ = weighScene }, { _ = texture },
+            { _ = lines }, { _ = pack }, { _ = compose }, { _ = composeBaked },
+        ]
+        DispatchQueue.concurrentPerform(iterations: tasks.count) { tasks[$0]() }
+    }
 
     private static func color(_ name: String, _ source: String) -> CIColorKernel {
         guard let kernel = general(name, source) as? CIColorKernel else { fatalError("\(name) isn't a color kernel") }
@@ -130,10 +141,10 @@ enum Kernels {
         float skin = clamp(body + face, 0.0f, 1.0f);
 
         float3 l0 = logColor(photo.rgb);
-        float3 l1 = b1.a > 0.02f ? logColor(b1.rgb / b1.a) : l0;
-        float3 l2 = b2.a > 0.02f ? logColor(b2.rgb / b2.a) : l1;
-        float3 l3 = b3.a > 0.02f ? logColor(b3.rgb / b3.a) : l2;
-        float3 l4 = b4.a > 0.02f ? logColor(b4.rgb / b4.a) : l3;
+        float3 l1 = mix(l0, logColor(b1.rgb / max(b1.a, 0.01f)), smoothstep(0.01f, 0.04f, b1.a));
+        float3 l2 = mix(l1, logColor(b2.rgb / max(b2.a, 0.01f)), smoothstep(0.01f, 0.04f, b2.a));
+        float3 l3 = mix(l2, logColor(b3.rgb / max(b3.a, 0.01f)), smoothstep(0.01f, 0.04f, b3.a));
+        float3 l4 = mix(l3, logColor(b4.rgb / max(b4.a, 0.01f)), smoothstep(0.01f, 0.04f, b4.a));
 
         float3 fine = l0 - l1, vein = l1 - l2, gap = l2 - l3, form = l3 - l4;
         float fineShape = shape(fine), veinShape = shape(vein), gapShape = shape(gap), formShape = shape(form);
@@ -212,6 +223,43 @@ enum Kernels {
         c *= target / max(y, 1e-4f);
 
         // Color. Vivid lifts muted colors most and skin least, so skin doesn't turn orange.
+        float gray = luma(c);
+        float most = max(c.r, max(c.g, c.b)), least = min(c.r, min(c.g, c.b));
+        float vivid = (most - least) / max(most, 0.05f);
+        float gain = saturation < 0.0f ? 1.0f + saturation
+                                       : 1.0f + saturation * 0.9f * (1.0f - 0.6f * vivid) * (1.0f - 0.45f * skin);
+        c = gray + (c - gray) * gain;
+        return float4(c, 1.0f);
+    }
+    """
+
+    /// Fast 4-texture compose for baked previews: zero log/tanh/faint math per slider tick.
+    private static let composeBakedSource = """
+    [[ stitchable ]] float4 composeBaked(coreimage::sample_t base, coreimage::sample_t cleanLin,
+                                         coreimage::sample_t defScene, coreimage::sample_t extra,
+                                         float4 settings, float2 sceneSettings, float lilacTarget) {
+        float definition = settings.x * (0.7f + 0.5f * settings.x * settings.x);
+        float shadows = settings.y, saturation = settings.z, clean = settings.w;
+        float face = base.a, skin = cleanLin.a;
+
+        float3 l = base.rgb
+                 + clean * cleanLin.rgb
+                 + (clean * clean) * extra.rgb
+                 + definition * defScene.rgb;
+        float lilac = max(0.0f, lilacTarget - (l.g - l.b));
+        l.b -= clean * extra.a * lilac;
+        l += sceneSettings.x * defScene.a;
+
+        float3 warm = float3(0.10f, 0.0f, -0.16f);
+        l += sceneSettings.y * (warm - luma(warm));
+        float3 c = max(exp(l) - 0.02f, 0.0f);
+
+        float y = clamp(luma(c), 0.0f, 1.0f);
+        float amount = shadows < 0.0f ? shadows * mix(1.0f, 0.5f, face) : shadows;
+        float power = amount < 0.0f ? 1.0f - 0.75f * amount : 1.0f / (1.0f + 0.7f * amount);
+        float target = pow(max(y, 1e-4f), power);
+        c *= target / max(y, 1e-4f);
+
         float gray = luma(c);
         float most = max(c.r, max(c.g, c.b)), least = min(c.r, min(c.g, c.b));
         float vivid = (most - least) / max(most, 0.05f);

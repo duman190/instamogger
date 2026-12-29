@@ -9,6 +9,7 @@ final class EditorModel {
     enum Phase: Equatable { case empty, opening, ready }
 
     private(set) var phase = Phase.empty
+    private(set) var livePreview: LivePreview?
     private(set) var original: CGImage?
     private(set) var edited: CGImage?
     private(set) var thumbnails: [String: CGImage] = [:]
@@ -20,41 +21,89 @@ final class EditorModel {
     var problem: String?
 
     /// Kept from one photo to the next.
-    var settings = Look.standard.settings { didSet { if settings != oldValue { render() } } }
+    var settings = Look.standard.settings {
+        didSet {
+            // When GPU live preview is active, ZoomView draws directly from the 4 baked Metal textures on VSync.
+            // Only fall back to CPU CGImage rendering if Metal is unavailable.
+            if settings != oldValue, livePreview == nil { renderFallback() }
+        }
+    }
 
     private let engine = PhotoEngine()
     private var rendering = false
+    private var openGeneration = 0
+    private var openTask: Task<Void, Never>?
     private var noteTimer: Task<Void, Never>?
+
+    init() {
+        // Pre-compile Metal/CI shaders and warm Vision neural nets in the background during launch & picker browsing.
+        Task.detached(priority: .utility) { PhotoEngine.warmUp() }
+    }
 
     var look: Look? { Look.all.first { $0.settings == settings } }
 
-    func open(_ item: PhotosPickerItem) async {
-        let before = phase
+    func open(_ item: PhotosPickerItem) {
+        openTask?.cancel()
+        openGeneration += 1
+        let gen = openGeneration
+        let snapshot = (phase, livePreview, original, edited, thumbnails, photoNumber)
         phase = .opening
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { throw EditError.unreadable }
-            try await open(data)
-        } catch {
-            phase = before
-            problem = error.localizedDescription
+
+        openTask = Task {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else { throw EditError.unreadable }
+                guard !Task.isCancelled, gen == openGeneration else { return }
+                try await openData(data, generation: gen)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard gen == openGeneration else { return }
+                (phase, livePreview, original, edited, thumbnails, photoNumber) = snapshot
+                problem = error.localizedDescription
+            }
         }
     }
 
     func open(_ data: Data) async throws {
+        openTask?.cancel()
+        openGeneration += 1
+        let gen = openGeneration
         phase = .opening
-        let opened = try await engine.open(data)
-        let first = try await engine.render(settings)
-        original = opened.original
-        edited = first
+        try await openData(data, generation: gen)
+    }
+
+    private func openData(_ data: Data, generation gen: Int) async throws {
+        // Stage 1: Fast hardware-subsampled decode + GPU upload so the new photo appears immediately (~25-80 ms).
+        let decoded = try await Task.detached(priority: .userInitiated) {
+            try PhotoEngine.decode(data)
+        }.value
+        guard !Task.isCancelled, gen == openGeneration else { return }
+
+        livePreview = decoded.livePreview
+        original = decoded.cgImage
+        edited = decoded.livePreview == nil ? decoded.cgImage : nil
         thumbnails = [:]
         photoNumber += 1
+
+        // Stage 2: Vision body/face/skin mapping + single-command-buffer Metal bake + batch 7-look thumbnails.
+        let opened = try await engine.prepare(decoded)
+        guard !Task.isCancelled, gen == openGeneration else { return }
+
+        livePreview = opened.livePreview
+        original = opened.original
+        if opened.livePreview == nil {
+            edited = try await engine.render(settings)
+        } else {
+            edited = nil
+        }
+        thumbnails = opened.thumbnails
         phase = .ready
+
         if !opened.foundPerson {
             show(opened.foundFace ? "No body found, so Definition does nothing." : "No person found, so Definition and Skin do nothing.", seconds: 5)
         } else if !opened.foundFace {
             show("No face found, so Definition treats all skin as body.", seconds: 5)
         }
-        for look in Look.all { thumbnails[look.name] = try? await engine.thumbnail(look.settings) }
     }
 
     func save(beforeAndAfter: Bool) async {
@@ -76,8 +125,8 @@ final class EditorModel {
         }
     }
 
-    /// Draws the newest settings. While one frame is being made, only the latest change waits.
-    private func render() {
+    /// Fallback CGImage renderer when Metal is unavailable.
+    private func renderFallback() {
         guard phase == .ready, !rendering else { return }
         rendering = true
         Task {

@@ -13,14 +13,23 @@ struct BodyMap {
     var shoulderWidth: Double
     var skin: SkinColor
     var foundPerson: Bool
+    /// Raw single-pass Vision person buffer when no close-up masks were composited (top-left pixel order).
+    var personBuffer: CVPixelBuffer? = nil
+    /// Detected face ovals in photo pixel coordinates (bottom-left origin).
+    var ovals: [FaceOval] = []
 
     /// The same map for a larger or smaller copy of the photo.
     func resized(to size: CGSize) -> BodyMap {
-        let scale = CGAffineTransform(scaleX: size.width / person.extent.width, y: size.height / person.extent.height)
+        let sx = size.width / person.extent.width, sy = size.height / person.extent.height
+        let scale = CGAffineTransform(scaleX: sx, y: sy)
         var copy = self
         let frame = CGRect(origin: .zero, size: size)
         copy.person = person.clampedToExtent().transformed(by: scale).cropped(to: frame)
         copy.face = face.clampedToExtent().transformed(by: scale).cropped(to: frame)
+        copy.ovals = ovals.map {
+            FaceOval(center: CGPoint(x: $0.center.x * sx, y: $0.center.y * sy),
+                     width: $0.width * sx, height: $0.height * sy, tilt: $0.tilt)
+        }
         return copy
     }
 }
@@ -33,16 +42,63 @@ struct SkinColor: Equatable {
 }
 
 enum BodyMapper {
-    /// `photo` is upright and starts at (0, 0).
-    static func map(_ photo: CIImage, context: CIContext) throws -> BodyMap {
+    private static let warmLock = NSLock()
+    private static var warmed = false
+
+    /// Pre-loads Vision neural network models on a tiny image so the first real photo has zero cold-start delay.
+    static func warmUp() {
+        warmLock.lock()
+        let already = warmed
+        warmed = true
+        warmLock.unlock()
+        guard !already else { return }
+
+        let size = 64
+        var bytes = [UInt8](repeating: 128, count: size * size * 4)
+        let cg = bytes.withUnsafeMutableBytes { ptr -> CGImage? in
+            guard let ctx = CGContext(
+                data: ptr.baseAddress, width: size, height: size,
+                bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: PhotoEditor.space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            return ctx.makeImage()
+        }
+        guard let cg else { return }
+        let people = VNGeneratePersonSegmentationRequest()
+        people.qualityLevel = .accurate
+        people.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let faces = VNDetectFaceRectanglesRequest()
+        let pose = VNDetectHumanBodyPoseRequest()
+        #if targetEnvironment(simulator)
+        people.qualityLevel = .fast
+        for request in [people, faces, pose] as [VNRequest] { Sighting.useCPU(request) }
+        #endif
+        try? VNImageRequestHandler(cgImage: cg).perform([people, faces, pose])
+    }
+
+    /// `photo` is upright and starts at (0, 0). Passing the decoded `cgImage` avoids extra GPU readbacks in Vision.
+    static func map(_ photo: CIImage, cgImage: CGImage? = nil, context: CIContext) throws -> BodyMap {
         let full = photo.extent
-        let whole = try Sighting(of: photo, in: full, context: context)
+        let whole = try Sighting(of: photo, cgImage: cgImage, in: full, context: context)
         var figures = whole.figures
         if figures.isEmpty, whole.coverage(of: full) < 0.005 {
-            // Nobody in sight. Someone tiny only shows up from closer.
-            for part in parts(of: full) {
-                let found = (try? Sighting(of: photo, in: part, outline: false, context: context))?.figures ?? []
-                for figure in found where !figures.contains(where: { $0.isSame(as: figure) }) { figures.append(figure) }
+            // Nobody in sight. Someone tiny only shows up from closer — check all 9 tiles concurrently.
+            let tileRects = parts(of: full)
+            var foundPerTile = [[Figure]](repeating: [], count: tileRects.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: tileRects.count) { idx in
+                let found = (try? Sighting(of: photo, cgImage: cgImage, in: tileRects[idx], outline: false, context: context))?.figures ?? []
+                if !found.isEmpty {
+                    lock.lock()
+                    foundPerTile[idx] = found
+                    lock.unlock()
+                }
+            }
+            for tileFigures in foundPerTile {
+                for figure in tileFigures where !figures.contains(where: { $0.isSame(as: figure) }) {
+                    figures.append(figure)
+                }
             }
         }
         // Far smaller people are passers-by.
@@ -52,41 +108,83 @@ enum BodyMapper {
         // Vision's outline misses people who are small in the photo, so they are outlined again from close up.
         let clear = CIImage(color: .black).cropped(to: full)
         var person = whole.outline ?? clear
+        var personModified = false
         var ovals = whole.ovals
         var area = CGRect.null
-        for i in figures.indices {
-            let seen = whole.coverage(of: figures[i].torso)
+
+        struct Refinement {
+            var figure: Figure
+            var placements: [(outline: CIImage, close: CGRect)] = []
+            var nearOvals: [FaceOval] = []
             var closest: CGRect?
+        }
+
+        func refine(_ initial: Figure) -> Refinement {
+            var result = Refinement(figure: initial)
+            let seen = whole.coverage(of: initial.torso)
             // First with room for legs and arms the pose missed, then tighter: the outline can still miss them from further away.
             for room in [1.8, 1.25] {
-                let close = figures[i].surroundings(in: full, room: room)
+                let close = result.figure.surroundings(in: full, room: room)
                 guard max(close.width, close.height) < 0.6 * max(full.width, full.height) || seen < 0.25 else { break }
-                guard let near = try? Sighting(of: photo, in: close, context: context), let outline = near.outline else { continue }
+                guard let near = try? Sighting(of: photo, cgImage: cgImage, in: close, context: context), let outline = near.outline else { continue }
                 // From close up the size is right, too. From afar a stray face can pass for a bigger person.
-                let same = near.figures.filter { figures[i].box.contains($0.middle) && near.coverage(of: $0.torso) > 0.25 }
-                if let same = same.max(by: { $0.shoulder < $1.shoulder }) { figures[i] = same }
-                guard near.coverage(of: figures[i].torso) > max(0.25, seen * 0.8) else { continue }
-                person = place(outline, in: close, over: person)
-                ovals = near.ovals + ovals.filter { far in !near.ovals.contains { $0.overlaps(far) } }
-                closest = close
+                let same = near.figures.filter { result.figure.box.contains($0.middle) && near.coverage(of: $0.torso) > 0.25 }
+                if let same = same.max(by: { $0.shoulder < $1.shoulder }) { result.figure = same }
+                guard near.coverage(of: result.figure.torso) > max(0.25, seen * 0.8) else { continue }
+                result.placements.append((outline, close))
+                result.nearOvals = near.ovals
+                result.closest = close
             }
-            area = area.union(closest ?? full)
+            return result
+        }
+
+        let refinements: [Refinement]
+        if figures.count <= 1 {
+            refinements = figures.map(refine)
+        } else {
+            var results = [Refinement?](repeating: nil, count: figures.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: figures.count) { i in
+                let r = refine(figures[i])
+                lock.lock()
+                results[i] = r
+                lock.unlock()
+            }
+            refinements = results.compactMap { $0 }
+        }
+
+        for i in refinements.indices {
+            let r = refinements[i]
+            figures[i] = r.figure
+            for p in r.placements {
+                person = place(p.outline, in: p.close, over: person)
+                personModified = true
+            }
+            if !r.nearOvals.isEmpty {
+                ovals = r.nearOvals + ovals.filter { far in !r.nearOvals.contains { $0.overlaps(far) } }
+            }
+            area = area.union(r.closest ?? full)
         }
         if area.isNull { area = full }
 
         let face = ovals.reduce(clear) { $1.image(size: full.size).applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: $0]) }
             .cropped(to: full)
-        var pixels = SmallPicture(photo: photo, person: person, face: face, area: area, context: context)
+        var rawPersonBuffer = personModified ? nil : whole.rawBuffer
+        var pixels = SmallPicture(photo: photo, cgImage: cgImage, person: person, personBuffer: rawPersonBuffer,
+                                  ovals: ovals, full: full, area: area, context: context)
         let foundPerson = pixels.personShare > 0.005
         if !foundPerson, !ovals.isEmpty {
             // A face without a body: still keep it smooth, and keep Scene off it.
             person = face
-            pixels = SmallPicture(photo: photo, person: person, face: face, area: area, context: context)
+            rawPersonBuffer = nil
+            pixels = SmallPicture(photo: photo, cgImage: cgImage, person: person, personBuffer: nil,
+                                  ovals: ovals, full: full, area: area, context: context)
         }
         let shoulder = figures.map(\.shoulder).max() ?? pixels.personWidth * area.width * 0.6
         return BodyMap(person: person, face: face, faceCount: ovals.count,
                        shoulderWidth: min(max(shoulder / full.width, 0.015), 0.9),
-                       skin: pixels.skinColor(), foundPerson: foundPerson)
+                       skin: pixels.skinColor(), foundPerson: foundPerson,
+                       personBuffer: rawPersonBuffer, ovals: ovals)
     }
 
     /// Nine overlapping parts, each half as wide and high as the photo.
@@ -171,36 +269,60 @@ private struct Sighting {
     let ovals: [FaceOval]
     let figures: [Figure]
 
-    init(of photo: CIImage, in area: CGRect, outline: Bool = true, context: CIContext) throws {
+    var rawBuffer: CVPixelBuffer? { buffer }
+
+    init(of photo: CIImage, cgImage: CGImage? = nil, in area: CGRect, outline: Bool = true, context: CIContext) throws {
         self.area = area
-        // Vision scales down anyway. 2048 is enough for clean outlines and keeps 48 MP photos fast.
-        let scale = min(1, 2048 / max(area.width, area.height))
-        let small = photo.cropped(to: area).transformed(by: CGAffineTransform(translationX: -area.minX, y: -area.minY))
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let picture = context.createCGImage(small, from: small.extent.integral) else { throw EditError.unreadable }
+        let picture: CGImage
+        if let base = cgImage,
+           base.width == Int(photo.extent.width),
+           base.height == Int(photo.extent.height),
+           max(area.width, area.height) <= 2048 {
+            if area == photo.extent {
+                picture = base
+            } else {
+                let cgRect = CGRect(x: area.minX, y: Double(base.height) - area.maxY,
+                                    width: area.width, height: area.height).integral
+                guard let cropped = base.cropping(to: cgRect) else { throw EditError.unreadable }
+                picture = cropped
+            }
+        } else {
+            // Vision scales down anyway. 2048 is enough for clean outlines and keeps 48 MP photos fast.
+            let scale = min(1, 2048 / max(area.width, area.height))
+            let small = photo.cropped(to: area).transformed(by: CGAffineTransform(translationX: -area.minX, y: -area.minY))
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard let rendered = context.createCGImage(small, from: small.extent.integral) else { throw EditError.unreadable }
+            picture = rendered
+        }
 
         let people = VNGeneratePersonSegmentationRequest()
         people.qualityLevel = .accurate
         people.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        let faces = VNDetectFaceLandmarksRequest()
+        let faces = VNDetectFaceRectanglesRequest()
         let pose = VNDetectHumanBodyPoseRequest()
         #if targetEnvironment(simulator)
         // The simulator only finds faces. The fast outline runs but comes back empty; the accurate one fails.
         people.qualityLevel = .fast
         for request in [people, faces, pose] as [VNRequest] { Self.useCPU(request) }
         #endif
+
         let handler = VNImageRequestHandler(cgImage: picture)
-        if outline {
-            do { try handler.perform([people]) } catch {
-                Self.log.error("Finding the person failed: \(error, privacy: .public)")
-                throw EditError.notAnalyzed
+        let batch: [VNRequest] = outline ? [people, faces, pose] : [faces, pose]
+        do {
+            try handler.perform(batch)
+        } catch {
+            // Fall back to independent requests so a face/pose error never blocks person segmentation.
+            if outline {
+                do { try handler.perform([people]) } catch {
+                    Self.log.error("Finding the person failed: \(error, privacy: .public)")
+                    throw EditError.notAnalyzed
+                }
+            }
+            for request in [faces, pose] as [VNRequest] {
+                do { try handler.perform([request]) } catch { Self.log.error("\(type(of: request), privacy: .public) failed: \(error, privacy: .public)") }
             }
         }
-        // Without these the editor can still do its work: one stands in for the other.
-        for request in [faces, pose] as [VNRequest] {
-            do { try handler.perform([request]) } catch { Self.log.error("\(type(of: request), privacy: .public) failed: \(error, privacy: .public)") }
-        }
-        buffer = people.results?.first?.pixelBuffer
+        buffer = outline ? people.results?.first?.pixelBuffer : nil
 
         let bodies = pose.results ?? []
         var ovals = (faces.results ?? []).map { FaceOval(face: $0, area: area) }
@@ -245,7 +367,7 @@ private struct Sighting {
     }
 
     #if targetEnvironment(simulator)
-    private static func useCPU(_ request: VNRequest) {
+    static func useCPU(_ request: VNRequest) {
         guard let stages = try? request.supportedComputeStageDevices else { return }
         for (stage, devices) in stages {
             if let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } }) { request.setComputeDevice(cpu, for: stage) }
@@ -261,6 +383,13 @@ struct FaceOval {
     var height: Double
     /// Radians, counterclockwise.
     var tilt: Double
+
+    init(center: CGPoint, width: Double, height: Double, tilt: Double) {
+        self.center = center
+        self.width = width
+        self.height = height
+        self.tilt = tilt
+    }
 
     /// `area` is the part of the photo Vision looked at.
     init(face: VNFaceObservation, area: CGRect) {
@@ -290,6 +419,20 @@ struct FaceOval {
         hypot(center.x - other.center.x, center.y - other.center.y) < max(width, other.width) * 0.7
     }
 
+    /// Evaluates the same soft radial oval (radius 78...112 in local 200x200 space) at a CI bottom-left point.
+    func value(at point: CGPoint) -> Double {
+        guard width > 0, height > 0 else { return 0 }
+        let dx = point.x - center.x, dy = point.y - center.y
+        let c = cos(tilt), s = sin(tilt)
+        let u = (dx * c + dy * s) * (200.0 / width)
+        let v = (-dx * s + dy * c) * (200.0 / height)
+        let r = hypot(u, v)
+        if r <= 78 { return 1 }
+        if r >= 112 { return 0 }
+        let t = (r - 78) / 34
+        return 1 - t * t * (3 - 2 * t)
+    }
+
     func image(size: CGSize) -> CIImage {
         let gradient = CIFilter(name: "CIRadialGradient", parameters: [
             kCIInputCenterKey: CIVector(x: 0, y: 0), "inputRadius0": 78, "inputRadius1": 112,
@@ -303,68 +446,162 @@ struct FaceOval {
 
 /// Part of the photo at thumbnail size, read back to measure the skin.
 private struct SmallPicture {
-    var color: [SIMD3<Double>] = []
-    var person: [Double] = []
-    var face: [Double] = []
+    private var rgbBytes: [UInt8] = []
+    private var personBytes: [UInt8] = []
+    private var faceMask: [Bool] = []
     var width = 0, height = 0
 
-    init(photo: CIImage, person: CIImage, face: CIImage, area: CGRect, context: CIContext) {
+    init(photo: CIImage, cgImage: CGImage?, person: CIImage, personBuffer: CVPixelBuffer?,
+         ovals: [FaceOval], full: CGRect, area: CGRect, context: CIContext) {
         let scale = 320 / max(area.width, area.height)
         width = max(1, Int(area.width * scale)); height = max(1, Int(area.height * scale))
-        let shrink = CGAffineTransform(translationX: -area.minX, y: -area.minY)
-            .concatenating(CGAffineTransform(scaleX: Double(width) / area.width, y: Double(height) / area.height))
-        func read(_ image: CIImage, managed: Bool) -> [Float] {
-            var values = [Float](repeating: 0, count: width * height * 4)
-            let small = image.cropped(to: area).clampedToExtent().transformed(by: shrink, highQualityDownsample: true)
-            values.withUnsafeMutableBytes {
-                context.render(small, toBitmap: $0.baseAddress!, rowBytes: width * 16,
-                               bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBAf,
-                               colorSpace: managed ? PhotoEditor.space : nil)
+        let count = width * height
+        rgbBytes = [UInt8](repeating: 0, count: count * 4)
+
+        // Fast CPU downsample when we already have the decoded CGImage, avoiding a GPU flush.
+        var drewPhotoOnCPU = false
+        if let base = cgImage, base.width == Int(full.width), base.height == Int(full.height) {
+            let source: CGImage?
+            if area == full {
+                source = base
+            } else {
+                let cgRect = CGRect(x: area.minX, y: Double(base.height) - area.maxY,
+                                    width: area.width, height: area.height).integral
+                source = base.cropping(to: cgRect)
             }
-            return values
+            if let source {
+                rgbBytes.withUnsafeMutableBytes { ptr in
+                    if let cgCtx = CGContext(
+                        data: ptr.baseAddress, width: width, height: height,
+                        bitsPerComponent: 8, bytesPerRow: width * 4,
+                        space: PhotoEditor.space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ) {
+                        cgCtx.interpolationQuality = .medium
+                        cgCtx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+                        drewPhotoOnCPU = true
+                    }
+                }
+            }
         }
-        let c = read(photo, managed: true), p = read(person, managed: false), f = read(face, managed: false)
-        for i in 0..<(width * height) {
-            color.append(SIMD3(Double(c[i * 4]), Double(c[i * 4 + 1]), Double(c[i * 4 + 2])))
-            self.person.append(Double(p[i * 4])); self.face.append(Double(f[i * 4]))
+        if !drewPhotoOnCPU {
+            let shrink = CGAffineTransform(translationX: -area.minX, y: -area.minY)
+                .concatenating(CGAffineTransform(scaleX: Double(width) / area.width, y: Double(height) / area.height))
+            let small = photo.cropped(to: area).clampedToExtent().transformed(by: shrink, highQualityDownsample: true)
+            rgbBytes.withUnsafeMutableBytes {
+                context.render(small, toBitmap: $0.baseAddress!, rowBytes: width * 4,
+                               bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBA8,
+                               colorSpace: PhotoEditor.space)
+            }
+        }
+
+        // Sample the raw Vision person buffer directly on CPU when available; otherwise render 1-byte R8.
+        personBytes = [UInt8](repeating: 0, count: count)
+        if let buf = personBuffer {
+            CVPixelBufferLockBaseAddress(buf, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+            if let base = CVPixelBufferGetBaseAddress(buf)?.assumingMemoryBound(to: UInt8.self) {
+                let bw = CVPixelBufferGetWidth(buf), bh = CVPixelBufferGetHeight(buf), stride = CVPixelBufferGetBytesPerRow(buf)
+                let invW = 1.0 / Double(width), invH = 1.0 / Double(height)
+                for row in 0..<height {
+                    let ciY = area.maxY - (Double(row) + 0.5) * invH * area.height
+                    let v = min(max(1.0 - (ciY - full.minY) / full.height, 0), 0.999999)
+                    let by = Int(v * Double(bh)) * stride
+                    let dstRow = row * width
+                    for col in 0..<width {
+                        let ciX = area.minX + (Double(col) + 0.5) * invW * area.width
+                        let u = min(max((ciX - full.minX) / full.width, 0), 0.999999)
+                        personBytes[dstRow + col] = base[by + Int(u * Double(bw))]
+                    }
+                }
+            }
+        } else {
+            let shrink = CGAffineTransform(translationX: -area.minX, y: -area.minY)
+                .concatenating(CGAffineTransform(scaleX: Double(width) / area.width, y: Double(height) / area.height))
+            let small = person.cropped(to: area).clampedToExtent().transformed(by: shrink, highQualityDownsample: true)
+            personBytes.withUnsafeMutableBytes {
+                context.render(small, toBitmap: $0.baseAddress!, rowBytes: width,
+                               bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .R8,
+                               colorSpace: nil)
+            }
+        }
+
+        // Evaluate face ovals directly on CPU — zero GPU flush.
+        faceMask = [Bool](repeating: false, count: count)
+        if !ovals.isEmpty {
+            let invW = 1.0 / Double(width), invH = 1.0 / Double(height)
+            for row in 0..<height {
+                let ciY = area.maxY - (Double(row) + 0.5) * invH * area.height
+                let dstRow = row * width
+                for col in 0..<width {
+                    let ciX = area.minX + (Double(col) + 0.5) * invW * area.width
+                    let pt = CGPoint(x: ciX, y: ciY)
+                    for oval in ovals where oval.value(at: pt) > 0.8 {
+                        faceMask[dstRow + col] = true
+                        break
+                    }
+                }
+            }
         }
     }
 
-    var personShare: Double { Double(person.count { $0 > 0.5 }) / Double(max(person.count, 1)) }
+    var personShare: Double {
+        var hits = 0
+        for b in personBytes where b > 127 { hits += 1 }
+        return Double(hits) / Double(max(personBytes.count, 1))
+    }
 
     var personWidth: Double {
-        let columns = (0..<width).filter { x in (0..<height).contains { person[$0 * width + x] > 0.5 } }
-        guard let first = columns.first, let last = columns.last else { return 0.5 }
+        var first = -1, last = -1
+        for x in 0..<width {
+            var any = false
+            for y in 0..<height where personBytes[y * width + x] > 127 {
+                any = true; break
+            }
+            if any {
+                if first < 0 { first = x }
+                last = x
+            }
+        }
+        guard first >= 0 else { return 0.5 }
         return Double(last - first + 1) / Double(width)
     }
 
     /// Starts from the face, or from any skin-like color, and settles on the skin this person shows.
     func skinColor() -> SkinColor {
-        func ratios(_ c: SIMD3<Double>) -> SIMD2<Double> {
-            let r = log(max(c.x, 0) + 0.02), g = log(max(c.y, 0) + 0.02), b = log(max(c.z, 0) + 0.02)
-            return SIMD2(r - g, g - b)
-        }
-        func bright(_ c: SIMD3<Double>) -> Bool { let y = 0.23 * c.x + 0.69 * c.y + 0.08 * c.z; return y > 0.10 && y < 0.97 }
-        func skinLike(_ d: SIMD2<Double>) -> Bool { d.x > 0.04 && d.x < 0.95 && d.y > -0.12 && d.y < 0.9 }
-
+        let inv255 = 1.0 / 255.0
         var body: [SIMD2<Double>] = [], head: [SIMD2<Double>] = []
-        for i in color.indices where person[i] > 0.8 && bright(color[i]) {
-            let d = ratios(color[i])
-            guard skinLike(d) else { continue }
+        body.reserveCapacity(personBytes.count / 4)
+        for i in 0..<(width * height) where personBytes[i] > 204 {
+            let o = i * 4
+            let r = Double(rgbBytes[o]) * inv255
+            let g = Double(rgbBytes[o + 1]) * inv255
+            let b = Double(rgbBytes[o + 2]) * inv255
+            let y = 0.23 * r + 0.69 * g + 0.08 * b
+            guard y > 0.10 && y < 0.97 else { continue }
+            let lr = log(r + 0.02), lg = log(g + 0.02), lb = log(b + 0.02)
+            let d = SIMD2(lr - lg, lg - lb)
+            guard d.x > 0.04 && d.x < 0.95 && d.y > -0.12 && d.y < 0.9 else { continue }
             body.append(d)
-            if face[i] > 0.8 { head.append(d) }
+            if faceMask[i] { head.append(d) }
         }
         let start = head.count > 30 ? head : body
         guard start.count > 30 else { return SkinColor(mean: SIMD2(0.28, 0.2), inverse: SIMD3(60, 0, 60)) }
         var mean = SIMD2(median(start.map(\.x)), median(start.map(\.y)))
         var color = SkinColor(mean: mean, inverse: SIMD3(70, 0, 70))
         for _ in 0..<4 {
-            let near = body.filter { distance($0, color) < 3 }
-            guard near.count > 30 else { break }
-            mean = near.reduce(SIMD2(0, 0), +) / Double(near.count)
+            var sum = SIMD2<Double>(0, 0)
+            var count = 0
+            for d in body where distance(d, color) < 3 {
+                sum += d; count += 1
+            }
+            guard count > 30 else { break }
+            mean = sum / Double(count)
             var xx = 0.0, xy = 0.0, yy = 0.0
-            for d in near { let e = d - mean; xx += e.x * e.x; xy += e.x * e.y; yy += e.y * e.y }
-            let n = Double(near.count)
+            for d in body where distance(d, color) < 3 {
+                let e = d - mean; xx += e.x * e.x; xy += e.x * e.y; yy += e.y * e.y
+            }
+            let n = Double(count)
             // A floor on the spread, so a very even skin doesn't lose its blushes and shadows.
             xx = xx / n + 0.0022; xy /= n; yy = yy / n + 0.0022
             let det = xx * yy - xy * xy

@@ -4,16 +4,15 @@ import SwiftUI
 struct EditorScreen: View {
     @Bindable var model: EditorModel
     @State private var picked: PhotosPickerItem?
-    @State private var comparing = false
 
     var body: some View {
         VStack(spacing: 0) {
             if model.phase == .empty {
                 welcome
             } else {
-                topBar
-                photo
-                controls
+                TopBarView(model: model, picked: $picked)
+                PhotoViewportView(model: model)
+                ControlsPanelView(model: model)
             }
         }
         .background(Color.black.ignoresSafeArea())
@@ -21,7 +20,7 @@ struct EditorScreen: View {
         .onChange(of: picked) { _, item in
             guard let item else { return }
             picked = nil  // so the same photo can be picked again
-            Task { await model.open(item) }
+            model.open(item)
         }
         .alert("Something went wrong", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
             Button("OK") {}
@@ -47,8 +46,14 @@ struct EditorScreen: View {
         }
         .frame(maxWidth: .infinity)
     }
+}
 
-    private var topBar: some View {
+/// Isolated top bar so 120Hz slider drags never re-evaluate PhotosPicker or Menu.
+private struct TopBarView: View {
+    let model: EditorModel
+    @Binding var picked: PhotosPickerItem?
+
+    var body: some View {
         HStack {
             PhotosPicker(selection: $picked, matching: .images, preferredItemEncoding: .current) {
                 Label("Photos", systemImage: "photo.on.rectangle").frame(minHeight: 44)
@@ -71,40 +76,69 @@ struct EditorScreen: View {
         .padding(.horizontal, 16)
     }
 
-    private var photo: some View {
+    private func save(beforeAndAfter: Bool) { Task { await model.save(beforeAndAfter: beforeAndAfter) } }
+}
+
+/// Isolated GPU photo viewport with immediate Stage-1 display and zero-latency hold-to-compare.
+private struct PhotoViewportView: View {
+    let model: EditorModel
+    @State private var comparing = false
+
+    var body: some View {
+        let hasPhoto = model.livePreview != nil || model.original != nil || model.edited != nil
         ZStack {
-            if let picture = comparing ? model.original : model.edited {
-                ZoomView(picture: picture, photoNumber: model.photoNumber, comparing: $comparing)
-                    .accessibilityElement()
-                    .accessibilityLabel(comparing ? "Original photo" : "Edited photo")
-                    .accessibilityHint("Hold to see the original")
+            if hasPhoto {
+                ZoomView(
+                    preview: model.livePreview,
+                    fallback: comparing ? model.original : (model.edited ?? model.original),
+                    settings: model.settings,
+                    photoNumber: model.photoNumber,
+                    comparing: $comparing
+                )
+                .accessibilityElement()
+                .accessibilityLabel(comparing ? "Original photo" : "Edited photo")
+                .accessibilityHint("Hold to see the original")
             }
-            if model.phase == .opening {
+            if model.phase == .opening && !hasPhoto {
                 ProgressView("Finding face and muscles").padding(20).background(.ultraThinMaterial, in: .rect(cornerRadius: 14))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .bottom) {
-            if let text = comparing ? "Original" : model.note {
-                Text(text).font(.footnote.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: .capsule).padding(10).allowsHitTesting(false)
+            if comparing {
+                statusPill(text: "Original", spinning: false)
+            } else if model.phase == .opening && hasPhoto {
+                statusPill(text: "Finding face and muscles", spinning: true)
+            } else if let text = model.note {
+                statusPill(text: text, spinning: false)
             }
         }
     }
 
-    private var controls: some View {
+    private func statusPill(text: String, spinning: Bool) -> some View {
+        HStack(spacing: 8) {
+            if spinning { ProgressView().controlSize(.small) }
+            Text(text).font(.footnote.weight(.semibold))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: .capsule)
+        .padding(10)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Isolated controls container separating Look strip and Sliders.
+private struct ControlsPanelView: View {
+    @Bindable var model: EditorModel
+
+    var body: some View {
         VStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Look.all) { look in
-                        LookButton(look: look, picture: model.thumbnails[look.name], selected: model.look == look) {
-                            model.settings = look.settings
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
+            LookStripView(
+                thumbnails: model.thumbnails,
+                selectedLookName: model.look?.name,
+                onSelect: { model.settings = $0.settings }
+            )
             VStack(spacing: 0) {
                 EditSlider(name: "Definition", value: $model.settings.definition, range: 0...1)
                 EditSlider(name: "Shadows", value: $model.settings.shadows, range: -1...1, low: "darker", high: "lighter")
@@ -118,15 +152,43 @@ struct EditorScreen: View {
         .padding(.top, 12).padding(.bottom, 4)
         .disabled(model.phase != .ready)
     }
-
-    private func save(beforeAndAfter: Bool) { Task { await model.save(beforeAndAfter: beforeAndAfter) } }
 }
 
-private struct LookButton: View {
+private struct LookStripView: View {
+    let thumbnails: [String: CGImage]
+    let selectedLookName: String?
+    let onSelect: (Look) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(Look.all) { look in
+                    LookButton(
+                        look: look,
+                        picture: thumbnails[look.name],
+                        selected: selectedLookName == look.name,
+                        action: { onSelect(look) }
+                    )
+                    .equatable()
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .sensoryFeedback(.selection, trigger: selectedLookName) { _, name in name != nil }
+    }
+}
+
+private struct LookButton: View, Equatable {
     let look: Look
     let picture: CGImage?
     let selected: Bool
     let action: () -> Void
+
+    static func == (lhs: LookButton, rhs: LookButton) -> Bool {
+        lhs.look == rhs.look &&
+        lhs.selected == rhs.selected &&
+        lhs.picture.map(ObjectIdentifier.init) == rhs.picture.map(ObjectIdentifier.init)
+    }
 
     var body: some View {
         Button(action: action) {
